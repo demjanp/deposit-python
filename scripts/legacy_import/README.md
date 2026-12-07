@@ -51,3 +51,12 @@ descriptor locations, saved queries, and user tools. For multiple memberships,
 it uses the first direct class in legacy class order. Confirmed missing files
 omit only their descriptor values. The supplied large LAP dataset has three
 scoped assignments to `Sample`, and `Photo.Angle` is converted to Float.
+
+LAP stored profile outlines, arcs, breaks, inflections, measurements, details,
+and photo masks using the Polygon type. Their approved descriptors import as
+LineStrings with every original vertex in order. Photo masks carry a clipping
+boundary, and filled details retain their original fill and dash descriptors.
+Paths whose vertices all coincide are omitted with a warning that identifies
+the source object and descriptor. Open `Sample.Geometry` polygons retain
+their type and gain a final vertex equal to the first. Points and other
+polygons keep their original representation.

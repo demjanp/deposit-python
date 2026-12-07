@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import math
 import mimetypes
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time
@@ -30,6 +32,58 @@ TEMPORAL = {
 }
 SAMPLE_IDS = {66253, 67312, 68491}
 SAMPLE_FIELDS = {"Reconstruction", "Id", "Date_Created", "Date_Modified", "SW_Version"}
+LAP_PATHS = {
+    ("Arc", "Geometry"), ("Break", "Geometry"), ("Inflection", "Geometry"),
+    ("Measure", "Geometry"), ("Sample", "Profile"), ("Detail", "Geometry"),
+    ("Photo", "Mask"),
+}
+POLYGON_RING = re.compile(r"POLYGON\s*(Z)?\s*\(\s*\(([^()]*)\)\s*\)", re.IGNORECASE)
+LINESTRING = re.compile(r"LINESTRING\s*(Z)?\s*\(([^()]*)\)", re.IGNORECASE)
+
+
+def geometry_policy(cls, field, value):
+    if value["geometryType"] == "Polygon":
+        if (cls, field) in LAP_PATHS:
+            return "LineString"
+        if (cls, field) == ("Sample", "Geometry"):
+            return "Polygon"
+    return None
+
+
+def polygon_ring(wkt):
+    match = POLYGON_RING.fullmatch(wkt.strip())
+    if match is None or not match[2].strip():
+        raise ValueError("Expected a nonempty single-ring Polygon for LAP conversion")
+    return match[1], match[2]
+
+
+def vertex(token):
+    return tuple(map(float, token.split()))
+
+
+def is_collapsed(ring):
+    first, separator, rest = ring.partition(",")
+    if not separator:
+        raise ValueError("Expected at least two vertices in a LAP path")
+    origin = vertex(first)
+    return (len(origin) in (2, 3) and all(map(math.isfinite, origin))
+            and all(vertex(point) == origin for point in rest.split(",")))
+
+
+def convert_geometry(cls, field, value):
+    policy = geometry_policy(cls, field, value)
+    if policy is None:
+        return value
+    z, ring = polygon_ring(value["wkt"])
+    dimension = " Z" if z else ""
+    if policy == "LineString":
+        if is_collapsed(ring):
+            return None
+        return dict(value, geometryType=policy, wkt=f"LINESTRING{dimension}({ring})")
+    first, _, rest = ring.partition(",")
+    if vertex(first) == vertex(rest.rsplit(",", 1)[-1]):
+        return value
+    return dict(value, wkt=f"POLYGON{dimension}(({ring}, {first.strip()}))")
 
 
 def infer_type(kinds):
@@ -162,6 +216,11 @@ def build_snapshot(source):
             descriptor = row("Descriptor", objectId=object_id, name=field)
             try:
                 if kind == "DGeometry":
+                    value = convert_geometry(cls, field, value)
+                    if value is None:
+                        print(f"Warning: omitted collapsed geometry on object {oid}, {cls}.{field}: "
+                              "all vertices have the same coordinates", file=sys.stderr)
+                        continue
                     metadata = {k: v for k, v in value.items() if k != "geometryType"}
                     geometry = row("DGeometry", descriptorId=descriptor["id"], **value)
                     descriptor["geometryId"] = geometry["id"]
@@ -229,7 +288,7 @@ def same_value(kind, expected, actual):
     return False
 
 
-def verify(store, bundle, snapshot, mappings, coordinates):
+def verify(store, bundle, source, snapshot, mappings, coordinates):
     graph = snapshot["graph"]
     namespace = store.namespace_id
     manifest = bundle.manifest
@@ -243,6 +302,18 @@ def verify(store, bundle, snapshot, mappings, coordinates):
     }
     object_types = {obj["id"]: obj["classId"] for obj in graph["objects"]}
     target_graph = bundle.graph
+    source_geometries = {
+        (obj["id"], field): (oid, cls or "Sample", value)
+        for (oid, cls, fields), obj in zip(source["objects"], graph["objects"], strict=True)
+        for field, (kind, value) in fields.items() if kind == "DGeometry"
+    }
+    original_by_geometry = {
+        row["geometryId"]: (row["name"], *source_geometries.pop((row["objectId"], row["name"])))
+        for row in graph["descriptors"] if "geometryId" in row
+    }
+    for (_, field), (oid, cls, value) in source_geometries.items():
+        if geometry_policy(cls, field, value) != "LineString" or not is_collapsed(polygon_ring(value["wkt"])[1]):
+            raise ValueError(f"Object {oid}, {cls}.{field}: expected geometry is missing from the import")
 
     def check_geometry(expected, actual):
         if actual is None or any(actual.get(key) != expected[key] for key in expected if key != "wkt"):
@@ -251,6 +322,36 @@ def verify(store, bundle, snapshot, mappings, coordinates):
             return True
         options = {key: expected[key] for key in ("srid", "verticalSrid")}
         return coordinates(expected["wkt"], options) == coordinates(actual["wkt"], options)
+
+    def check_original_geometry(expected, actual):
+        field, oid, cls, original = original_by_geometry[expected["id"]]
+        policy = geometry_policy(cls, field, original)
+        if policy is None:
+            return check_geometry(original, actual)
+        if actual["geometryType"] != policy or any(
+            actual.get(key) != original[key] for key in ("srid", "verticalSrid", "axisOrder", "dimensions")
+        ):
+            return False
+        z, ring = polygon_ring(original["wkt"])
+        if policy == "LineString":
+            if is_collapsed(ring):
+                raise ValueError(f"Object {oid}, {cls}.{field}: collapsed geometry was imported")
+            match = LINESTRING.fullmatch(actual["wkt"].strip())
+            if match is None:
+                return False
+            actual_z, actual_ring = match.groups()
+        else:
+            first = vertex(ring.split(",", 1)[0])
+            actual_z, actual_ring = polygon_ring(actual["wkt"])
+            if first != vertex(ring.rsplit(",", 1)[-1]):
+                actual_ring, separator, closure = actual_ring.rpartition(",")
+                if not separator or vertex(closure) != first:
+                    return False
+        if bool(z) != bool(actual_z):
+            return False
+        return ring == actual_ring or (
+            list(map(vertex, ring.split(","))) == list(map(vertex, actual_ring.split(",")))
+        )
 
     def check_record(expected, actual):
         kind = expected["kind"]
@@ -280,8 +381,7 @@ def verify(store, bundle, snapshot, mappings, coordinates):
                 else:
                     match = same_value(declared, value, target)
             elif key == "wkt":
-                metadata = ("wkt", "axisOrder", "dimensions", "srid", "verticalSrid")
-                match = check_geometry({k: expected[k] for k in metadata}, actual)
+                match = check_original_geometry(expected, actual)
             elif key in ("srid", "verticalSrid"):
                 match = actual.get(key) == value
             else:
@@ -324,7 +424,7 @@ def report_operation(operation_id, lookup):
     print(f"Operation {operation_id} server state: {state}", file=sys.stderr, flush=True)
 
 
-def migrate(client, args, password, snapshot, providers):
+def migrate(client, args, password, source, snapshot, providers):
     token = client.login(args.deposit_user, password)
     selector = {"id": str(args.namespace)}
     with client.open_store(selector, username=args.deposit_user, password=password) as store:
@@ -381,7 +481,7 @@ def migrate(client, args, password, snapshot, providers):
         with store.export_exchange() as bundle:
             if bundle.manifest["exportedRevision"] != revision:
                 raise ValueError("Read-back was exported at a different revision than the applied import")
-            verify(store, bundle, snapshot, mappings, coordinates)
+            verify(store, bundle, source, snapshot, mappings, coordinates)
         print(f"Verification: {perf_counter() - started:.3f} s, graph and file bytes match", flush=True)
 
 
@@ -398,7 +498,8 @@ def main():
     started = perf_counter()
     try:
         with args.input.open(encoding="utf-8") as stream:
-            snapshot, providers = build_snapshot(json.load(stream))
+            source = json.load(stream)
+        snapshot, providers = build_snapshot(source)
         graph = snapshot["graph"]
         by_member = {record["entry"]: record["bytes"] for record in graph["resources"]}
         references = sum(
@@ -413,7 +514,7 @@ def main():
         password = os.environ.get("DEPOSIT_PASSWORD") or getpass("Deposit password: ")
         with GraphDatabase.driver(args.uri, auth=(args.bolt_user, bolt_password)) as driver:
             with Client(driver, database=args.database) as client:
-                migrate(client, args, password, snapshot, providers)
+                migrate(client, args, password, source, snapshot, providers)
     except (Exception, KeyboardInterrupt) as exc:
         sys.exit(f"Migration did not complete verification: {exc}")
     print(f"Import and verification complete: {perf_counter() - started:.3f} s")
