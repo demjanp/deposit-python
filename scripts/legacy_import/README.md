@@ -46,7 +46,8 @@ Success means the import was committed and its exported graph and file bytes
 matched the source after the conversions below. The scripts report timings,
 counts, omitted resources, and the Namespace and import operation IDs. If
 verification fails after a committed apply, the Namespace remains available
-for inspection.
+for inspection. Verification downloads the native export to a temporary file.
+Allow temporary space for the exported graph and file contents.
 
 The extractor reports ignored subclass links, extra class memberships,
 descriptor locations, saved queries, and user tools. For multiple memberships,

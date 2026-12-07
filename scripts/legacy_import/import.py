@@ -8,15 +8,16 @@ import mimetypes
 import os
 import re
 import sys
-from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from getpass import getpass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from uuid import UUID, uuid4
+from zipfile import ZipFile
 
-from deposit import Client, DepositError, DResource, TypedList, TypedValue
+from deposit import Client, DepositError, TypedList, TypedValue
 from neo4j import GraphDatabase
 
 
@@ -256,17 +257,6 @@ def build_snapshot(source):
     return {"manifest": manifest, "graph": graph}, providers
 
 
-def portable(value):
-    # Export records can contain nested leased collections and large text.
-    if isinstance(value, Mapping):
-        return {key: portable(item) for key, item in value.items()}
-    if isinstance(value, Sequence) and not isinstance(value, str):
-        return [portable(item) for item in value]
-    if hasattr(value, "chunks"):
-        return str(value)
-    return value
-
-
 def same_value(kind, expected, actual):
     if expected == actual:
         return True
@@ -288,20 +278,25 @@ def same_value(kind, expected, actual):
     return False
 
 
-def verify(store, bundle, source, snapshot, mappings, coordinates):
+def verify(namespace, archive, revision, source, snapshot, mappings, coordinates):
     graph = snapshot["graph"]
-    namespace = store.namespace_id
-    manifest = bundle.manifest
+    with archive.open("manifest.json") as stream:
+        manifest = json.load(stream)
     if (mappings["Namespace"] != {snapshot["manifest"]["sourceNamespaceId"]: namespace}
             or manifest["sourceNamespaceId"] != namespace or manifest["historyMode"] != "disabled"):
         raise ValueError("Read-back Namespace differs from the applied target")
+    if manifest["exportedRevision"] != revision:
+        raise ValueError("Read-back was exported at a different revision than the applied import")
 
     field_types = {
         (cls["id"], decl["name"]): decl["type"]
         for cls in graph["classes"] for decl in cls["descriptors"]
     }
     object_types = {obj["id"]: obj["classId"] for obj in graph["objects"]}
-    target_graph = bundle.graph
+    with archive.open("graph.json") as stream:
+        target_graph = json.load(stream)
+    if target_graph.keys() != graph.keys():
+        raise ValueError("Read-back graph categories differ from the imported graph")
     source_geometries = {
         (obj["id"], field): (oid, cls or "Sample", value)
         for (oid, cls, fields), obj in zip(source["objects"], graph["objects"], strict=True)
@@ -391,27 +386,27 @@ def verify(store, bundle, source, snapshot, mappings, coordinates):
         if kind == "Relationship" and expected.get("weight") != actual.get("weight"):
             raise ValueError(f"Read-back Relationship {actual['id']} has a different weight")
 
+    verified_entries = set()
     for category, rows in graph.items():
         kind = KINDS[category]
         ids = mappings[kind]
         expected = {ids[row["id"]]: row for row in rows}
         if len(expected) != len(rows) or len(ids) != len(rows):
             raise ValueError(f"Apply did not map every {kind} to a distinct identity")
-        for record in target_graph[category]:
-            actual = portable(record)
+        for actual in target_graph[category]:
             row = expected.pop(actual["id"], None)
             if row is None:
                 raise ValueError(f"Unexpected read-back {kind} {actual['id']}")
             check_record(row, actual)
             if kind == "DResource":
-                resource = DResource(from_dict={"type": "DResource", "value": {"resourceId": actual["id"]}})
-                with resource.open(store) as stream:
-                    info = resource.value
-                    if (info["bytes"], info["checksum"], info["filename"]) != (
-                            row["bytes"], row["sha256"], row["filename"]):
-                        raise ValueError(f"Read-back file metadata differs for {row['filename']!r}")
-                    while stream.read(1024 * 1024):
-                        pass  # The native reader checks the entire stream against its metadata.
+                entry = row["entry"]
+                if entry not in verified_entries:
+                    with archive.open(entry) as stream:
+                        if archive.getinfo(entry).file_size != row["bytes"] or (
+                            hashlib.file_digest(stream, "sha256").hexdigest() != row["sha256"]
+                        ):
+                            raise ValueError(f"Read-back file bytes differ for {row['filename']!r}")
+                    verified_entries.add(entry)
         if expected:
             raise ValueError(f"Read-back is missing {len(expected)} {kind} records")
 
@@ -425,12 +420,15 @@ def report_operation(operation_id, lookup):
 
 
 def migrate(client, args, password, source, snapshot, providers):
-    token = client.login(args.deposit_user, password)
     selector = {"id": str(args.namespace)}
-    with client.open_store(selector, username=args.deposit_user, password=password) as store:
+    token = client.login(args.deposit_user, password)
+    try:
         target = client.get_namespace(token, selector)
         if target["historyMode"] != "disabled":
             raise ValueError("The destination Namespace must have history disabled")
+    finally:
+        client.logout(token)
+    with client.open_store(selector, username=args.deposit_user, password=password) as store:
         print(f"Selected Namespace {store.namespace_id}", flush=True)
         analysis_id = client.new_operation_id()
         started = perf_counter()
@@ -473,15 +471,21 @@ def migrate(client, args, password, source, snapshot, providers):
             raise ValueError(f"Apply operation {apply_id} server state: {receipt['state']}")
         print(f"Operation {apply_id} COMMITTED", flush=True)
         started = perf_counter()
-        client.set_active_namespace(token, selector)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "readback.zip"
+            with store.export_exchange() as bundle:
+                bundle.save(path)
+            token = client.login(args.deposit_user, password)
+            try:
+                client.set_active_namespace(token, selector)
 
-        def coordinates(wkt, options):
-            return client.wkt_to_coordinates(token, wkt, options)["coordinates"]
+                def coordinates(wkt, options):
+                    return client.wkt_to_coordinates(token, wkt, options)["coordinates"]
 
-        with store.export_exchange() as bundle:
-            if bundle.manifest["exportedRevision"] != revision:
-                raise ValueError("Read-back was exported at a different revision than the applied import")
-            verify(store, bundle, source, snapshot, mappings, coordinates)
+                with ZipFile(path) as archive:
+                    verify(store.namespace_id, archive, revision, source, snapshot, mappings, coordinates)
+            finally:
+                client.logout(token)
         print(f"Verification: {perf_counter() - started:.3f} s, graph and file bytes match", flush=True)
 
 
