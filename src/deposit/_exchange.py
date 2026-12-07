@@ -3,12 +3,13 @@
 from base64 import b64decode, b64encode
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
-from io import BytesIO, RawIOBase
+from io import BufferedReader, BytesIO, FileIO, RawIOBase
 import json
 import os
 from pathlib import Path
 import re
 from shutil import copyfileobj
+from stat import S_ISREG
 import tempfile
 from threading import RLock
 from weakref import WeakSet
@@ -19,6 +20,7 @@ from .networkx import from_networkx
 
 
 CHUNK_BYTES = 1024 * 1024
+MAX_UPLOAD_BATCH_BYTES = 16 * CHUNK_BYTES
 _RESOURCE = re.compile(r"resources/[a-f0-9]{64}")
 
 
@@ -191,36 +193,101 @@ def _provider(source):
         raise TypeError("Exchange provider must be bytes, a path, or a binary stream")
 
 
-def _stream_blocks(stream):
+def _stream_blocks(stream, size=CHUNK_BYTES):
     while True:
-        block = stream.read(CHUNK_BYTES)
-        if not isinstance(block, bytes) or len(block) > CHUNK_BYTES:
+        block = stream.read(size)
+        if not isinstance(block, bytes) or len(block) > size:
             raise TypeError("Exchange provider must return bounded bytes")
         if not block:
             return
         yield block
 
 
-def _upload(execution, upload, member, blocks):
+def _batches(blocks, size):
+    buffer = bytearray()
+    for block in blocks:
+        if not buffer and len(block) == size:
+            yield block
+            continue
+        remaining = size - len(buffer)
+        if len(block) >= remaining:
+            buffer.extend(block[:remaining])
+            yield bytes(buffer)
+            buffer.clear()
+            block = block[remaining:]
+        buffer.extend(block)
+    if buffer:
+        yield bytes(buffer)
+
+
+def _upload(execution, upload, member, blocks, batch_size):
+    if batch_size:
+        blocks = _batches(blocks, batch_size)
     offset = 0
     for block in blocks:
-        _chunk(execution, upload, member, offset, block)
+        _chunk(execution, upload, member, offset, block, batch_size)
         offset += len(block)
     if offset == 0 and member.startswith("resources/"):
-        _chunk(execution, upload, member, 0, b"")
+        _chunk(execution, upload, member, 0, b"", batch_size)
 
 
-def _chunk(execution, upload, member, offset, block):
-    result = execution.run("deposit.exchange.uploadChunk", upload, member, offset, b64encode(block).decode("ascii"))
+def _chunk(execution, upload, member, offset, block, batch_size):
+    if batch_size:
+        result = execution.upload_batch(upload, member, offset, block)
+    else:
+        result = execution.run("deposit.exchange.uploadChunk", upload, member, offset, b64encode(block).decode("ascii"))
     if (result.get("uploadId"), result.get("member"), result.get("nextOffset")) != (upload, member, offset + len(block)):
         raise _invalid("Exchange upload acknowledgement differs")
 
 
+def _zip_metadata(endpoint, stream):
+    if not getattr(endpoint, "supports_sized_exchange_zip", False):
+        return {}
+    if type(stream) is BytesIO:
+        return {"bytes": max(0, stream.getbuffer().nbytes - stream.tell())}
+    if type(stream) is not FileIO and not (type(stream) is BufferedReader and type(stream.raw) is FileIO):
+        return {}
+    try:
+        info = os.fstat(stream.fileno())
+        if S_ISREG(info.st_mode):
+            return {"bytes": max(0, info.st_size - stream.tell())}
+    except OSError:
+        pass
+    return {}
+
+
+def _file_blocks(stream, size):
+    buffer = bytearray(size)
+    with memoryview(buffer) as view:
+        while True:
+            filled = 0
+            while filled < size:
+                count = stream.readinto(view[filled:])
+                if not count:
+                    if filled:
+                        yield buffer[:filled]
+                    return
+                filled += count
+            yield buffer
+
+
+def _upload_zip(execution, upload, stream, batch_size, metadata):
+    if batch_size:
+        blocks = _file_blocks(stream, batch_size) if "bytes" in metadata else _batches(
+            _stream_blocks(stream, batch_size), batch_size
+        )
+        execution.upload_zip_batches(upload, blocks)
+    else:
+        _upload(execution, upload, "package", _stream_blocks(stream), batch_size)
+
+
 def stage_zip(endpoint, source):
     """Send original package bytes from the current stream position."""
-    with _provider(source) as stream, _intake(endpoint, "zip", {}) as (execution, upload):
-        _upload(execution, upload, "package", _stream_blocks(stream))
-        return execution.run("deposit.exchange.finishUpload", upload)
+    with _provider(source) as stream:
+        metadata = _zip_metadata(endpoint, stream)
+        with _intake(endpoint, "zip", metadata) as (execution, upload, batch_size):
+            _upload_zip(execution, upload, stream, batch_size, metadata)
+            return execution.run("deposit.exchange.finishUpload", upload)
 
 
 def discard_package(endpoint, reference, *, control=False):
@@ -243,7 +310,10 @@ def _intake(endpoint, kind, metadata):
             if not isinstance(upload, str):
                 raise _invalid("Exchange upload acknowledgement has no identity")
             try:
-                yield execution, upload
+                batch_size = reference.get("bufferedBatchBytes", 0)
+                if type(batch_size) is not int or (batch_size and batch_size < CHUNK_BYTES):
+                    raise _invalid("Exchange upload acknowledgement has an invalid batch limit")
+                yield execution, upload, min(batch_size, MAX_UPLOAD_BATCH_BYTES)
             except OutcomeUnknown:
                 raise
             except OperationCommittedAfterCancel as exc:
@@ -325,16 +395,16 @@ def stage_snapshot(endpoint, snapshot, *, resources=None, resource_source=None):
             namespace = resource_source.namespace_id
         if namespace != manifest.get("sourceNamespaceId"):
             raise ValueError("Resource source belongs to another Namespace")
-    with _intake(endpoint, "snapshot", {"includeHistory": history is not None}) as (execution, upload):
-        _upload(execution, upload, "manifest", _json_blocks(manifest))
-        _upload(execution, upload, "graph", _json_blocks(graph))
+    with _intake(endpoint, "snapshot", {"includeHistory": history is not None}) as (execution, upload, batch_size):
+        _upload(execution, upload, "manifest", _json_blocks(manifest), batch_size)
+        _upload(execution, upload, "graph", _json_blocks(graph), batch_size)
         if history is not None:
-            _upload(execution, upload, "history", _json_blocks(history))
+            _upload(execution, upload, "history", _json_blocks(history), batch_size)
         for entry, source in explicit.items():
             if not isinstance(entry, str) or not _RESOURCE.fullmatch(entry):
                 raise ValueError("Resource providers must use content-addressed member names")
             with _provider(source) as stream:
-                _upload(execution, upload, entry, _stream_blocks(stream))
+                _upload(execution, upload, entry, _stream_blocks(stream), batch_size)
         staged = set(explicit)
         for record in graph.get("resources", ()):
             if not isinstance(record, Mapping) or not isinstance(record.get("entry"), str):
@@ -354,7 +424,7 @@ def stage_snapshot(endpoint, snapshot, *, resources=None, resource_source=None):
             else:
                 raise ValueError(f"No content provider for Exchange resource {entry!r}")
             with _provider(provider) as stream:
-                _upload(execution, upload, entry, _stream_blocks(stream))
+                _upload(execution, upload, entry, _stream_blocks(stream), batch_size)
                 staged.add(entry)
         return execution.run("deposit.exchange.finishUpload", upload)
 

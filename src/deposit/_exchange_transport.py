@@ -1,6 +1,7 @@
 """Connection-bound synchronous operation invocation."""
 
 from contextlib import contextmanager, suppress
+from itertools import chain, islice
 from threading import Lock
 from time import sleep
 from uuid import uuid7
@@ -22,7 +23,7 @@ _CONTROLS = {
     "deposit.get.importPlan", "deposit.get.importResult", "deposit.get.importResultPage", "deposit.get.importResultEntry",
     "deposit.import.discardPlan",
     "deposit.resource.info", "deposit.resource.downloadChunk", "deposit.utils.refresh",
-    *(f"deposit.exchange.{name}" for name in ("inspect", "memberPage", "graphPage", "readChunk", "discard")),
+    *(f"deposit.exchange.{name}" for name in ("inspect", "memberPage", "graphPage", "readChunk", "discard", "uploadBatch")),
 }
 _IMPORT_RESULTS = {
     "deposit.import.rows": "analysis",
@@ -120,6 +121,10 @@ class OperationEndpoint:
 
     def require_exchange(self):
         self._require_capabilities("exchangeIntake")
+
+    @property
+    def supports_sized_exchange_zip(self):
+        return "sizedExchangeZip" in self._capabilities
 
     def _require_capabilities(self, *required):
         if not self._capabilities.issuperset(required):
@@ -252,6 +257,54 @@ class OperationExecution:
         self._endpoint = endpoint
         self._session = session
         self._verify = verify
+
+    def upload_batch(self, upload, member, offset, block):
+        endpoint = self._endpoint
+        endpoint.check_running()
+        return _call(self._session, "deposit.exchange.uploadBatch", (upload, member, offset, block),
+                     endpoint.token, prepare=self._verify)
+
+    def upload_zip_batches(self, upload, blocks):
+        endpoint = self._endpoint
+        procedure = "deposit.exchange.uploadBatch"
+        entry = next(item for item in _manifest()["procedures"] if item["name"] == procedure)
+        query, parameters = build_query(entry, (upload, "package", 0, b""), endpoint.token, portable=True)
+        offset = 0
+        committed_offset = 0
+        try:
+            while (first := next(blocks, None)) is not None:
+                endpoint.check_running()
+                with self._session.begin_transaction() as transaction:
+                    if self._verify is not None:
+                        self._verify(transaction)
+                    for block in chain((first,), islice(blocks, 3)):
+                        endpoint.check_running()
+                        parameters["a2"] = offset
+                        parameters["a3"] = block
+                        result = transaction.run(query, parameters)
+                        row = result.single(strict=True)
+                        result.consume()
+                        next_offset = offset + len(block)
+                        if tuple(row.keys()) != ("data",) or not isinstance(row["data"], dict):
+                            raise TransportError("Server returned an invalid Exchange upload acknowledgment")
+                        data = row["data"]
+                        if (data.get("uploadId"), data.get("member"), data.get("nextOffset")) != (upload, "package", next_offset):
+                            raise TransportError("Exchange upload acknowledgment differs")
+                        offset = next_offset
+                    endpoint.check_running()
+                    transaction.commit()
+                    committed_offset = offset
+        except BaseException as exc:
+            if isinstance(exc, Neo4jError):
+                error = map_driver_error(exc)
+            elif isinstance(exc, Exception) and not isinstance(exc, (DepositError, TransportError)):
+                error = TransportError("Neo4j ZIP upload transaction failed")
+            else:
+                error = exc
+            error.add_note(f"ZIP upload acknowledged {offset} bytes, with transaction commits confirmed through {committed_offset}")
+            if error is exc:
+                raise
+            raise error from exc
 
     def run(self, procedure, *arguments, operation_id=None, cleanup=False, observe=None):
         entry = tracked_procedure(procedure)

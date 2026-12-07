@@ -3555,6 +3555,42 @@
       "invocation_owner": "Client"
     },
     {
+      "name": "deposit.exchange.uploadBatch",
+      "args": [
+        {
+          "name": "uploadId",
+          "type": "String",
+          "binding": "uploadId"
+        },
+        {
+          "name": "member",
+          "type": "String",
+          "binding": "member"
+        },
+        {
+          "name": "offset",
+          "type": "Long",
+          "binding": "offset"
+        },
+        {
+          "name": "bytes",
+          "type": "byte[]",
+          "binding": "bytes"
+        }
+      ],
+      "columns": [
+        "data"
+      ],
+      "mode": "WRITE",
+      "scope": "exchangeUpload",
+      "requires_token": true,
+      "token_index": 4,
+      "action": false,
+      "admin": false,
+      "batch_eligible": false,
+      "invocation_owner": "Client"
+    },
+    {
       "name": "deposit.exchange.finishUpload",
       "args": [
         {
