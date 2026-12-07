@@ -25,7 +25,6 @@ _CONTROLS = {
     *(f"deposit.exchange.{name}" for name in ("inspect", "memberPage", "graphPage", "readChunk", "discard")),
 }
 _IMPORT_RESULTS = {
-    "deposit.import.analyze": "analysis",
     "deposit.import.rows": "analysis",
     "deposit.import.dataByPattern": "analysis",
     "deposit.import.apply": "apply",
@@ -33,6 +32,7 @@ _IMPORT_RESULTS = {
 }
 _TRANSFER_RESULTS = {
     "deposit.resource.beginUpload", "deposit.resource.uploadChunk", "deposit.resource.finishUpload",
+    "deposit.import.exchange",
     "deposit.get.data", "deposit.get.namespaceData",
 }
 

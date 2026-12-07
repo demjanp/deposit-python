@@ -2774,7 +2774,7 @@
       "invocation_owner": "Store"
     },
     {
-      "name": "deposit.import.analyze",
+      "name": "deposit.import.exchange",
       "args": [
         {
           "name": "source",
@@ -2796,7 +2796,7 @@
         "data"
       ],
       "mode": "WRITE",
-      "scope": "operational",
+      "scope": "namespace",
       "requires_token": true,
       "token_index": 2,
       "action": true,
@@ -3606,119 +3606,6 @@
       "action": true,
       "tracked": "always",
       "cancellable": true,
-      "admin": false,
-      "batch_eligible": false,
-      "invocation_owner": "Client"
-    },
-    {
-      "name": "deposit.exchange.inspect",
-      "args": [
-        {
-          "name": "packageId",
-          "type": "String",
-          "binding": "packageId"
-        },
-        {
-          "name": "grant",
-          "type": "String",
-          "binding": "grant"
-        }
-      ],
-      "columns": [
-        "data"
-      ],
-      "mode": "READ",
-      "scope": "server",
-      "requires_token": true,
-      "token_index": 2,
-      "action": false,
-      "admin": false,
-      "batch_eligible": false,
-      "invocation_owner": "Client"
-    },
-    {
-      "name": "deposit.exchange.memberPage",
-      "args": [
-        {
-          "name": "packageId",
-          "type": "String",
-          "binding": "packageId"
-        },
-        {
-          "name": "grant",
-          "type": "String",
-          "binding": "grant"
-        },
-        {
-          "name": "leaseId",
-          "type": "String",
-          "binding": "leaseId"
-        },
-        {
-          "name": "cursor",
-          "type": "Map<String,Object>",
-          "binding": "cursor"
-        },
-        {
-          "name": "limit",
-          "type": "Long",
-          "binding": "limit"
-        }
-      ],
-      "columns": [
-        "data"
-      ],
-      "mode": "READ",
-      "scope": "server",
-      "requires_token": true,
-      "token_index": 5,
-      "action": false,
-      "admin": false,
-      "batch_eligible": false,
-      "invocation_owner": "Client"
-    },
-    {
-      "name": "deposit.exchange.graphPage",
-      "args": [
-        {
-          "name": "packageId",
-          "type": "String",
-          "binding": "packageId"
-        },
-        {
-          "name": "grant",
-          "type": "String",
-          "binding": "grant"
-        },
-        {
-          "name": "leaseId",
-          "type": "String",
-          "binding": "leaseId"
-        },
-        {
-          "name": "collection",
-          "type": "String",
-          "binding": "collection"
-        },
-        {
-          "name": "cursor",
-          "type": "Map<String,Object>",
-          "binding": "cursor"
-        },
-        {
-          "name": "limit",
-          "type": "Long",
-          "binding": "limit"
-        }
-      ],
-      "columns": [
-        "data"
-      ],
-      "mode": "READ",
-      "scope": "server",
-      "requires_token": true,
-      "token_index": 6,
-      "action": false,
       "admin": false,
       "batch_eligible": false,
       "invocation_owner": "Client"

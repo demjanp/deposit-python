@@ -8,6 +8,8 @@ from contextlib import contextmanager, suppress
 from functools import cache
 from importlib.metadata import version as distribution_version
 from importlib.resources import files
+from os import PathLike
+from pathlib import Path
 from threading import Condition, Lock
 from typing import Any
 from weakref import WeakValueDictionary
@@ -453,7 +455,7 @@ class Client:
                 pass
             raise
 
-    def clone_namespace(self, token: str, source, *, operation_id=None):
+    def clone_namespace(self, token: str, source, *, name=None, operation_id=None):
         """Create a Namespace atomically from a complete Exchange package.
 
         operation_id identifies the clone attempt. Upload steps use their own IDs."""
@@ -471,10 +473,13 @@ class Client:
                 reference = stage_zip(endpoint, source)
                 owned = True
             try:
+                request = {key: reference[key] for key in ("packageId", "grant")}
+                if isinstance(source, (str, PathLike)) and name is None:
+                    name = Path(source).stem
+                if name is not None:
+                    request["name"] = name
                 with endpoint.execution() as execution:
-                    envelope = execution.run("deposit.import.cloneNamespace", {
-                        name: reference[name] for name in ("packageId", "grant")
-                    }, operation_id=operation_id)
+                    envelope = execution.run("deposit.import.cloneNamespace", request, operation_id=operation_id)
                 result = self._result_view(token, envelope, CloneResult)
                 self._readers[id(result)] = result
                 return result

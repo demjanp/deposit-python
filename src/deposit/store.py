@@ -836,7 +836,7 @@ class Store:
         ))
 
     def from_networkx(self, graph, *, resources=None, resource_source=None, rules=None, operation_id=None):
-        """Analyze a Deposit MultiDiGraph with an optional analysis ID."""
+        """Apply a Deposit MultiDiGraph and return its commit summary."""
         return self.from_dict(from_networkx(graph), resources=resources, resource_source=resource_source,
                               rules=rules, operation_id=operation_id)
 
@@ -861,17 +861,17 @@ class Store:
         ], operation_id=operation_id)
 
     def import_subtree(self, subtree, *, resources=None, resource_source=None, rules=None, operation_id=None):
-        """Analyze a public subgraph with optional resources and an optional analysis ID."""
+        """Apply a public subgraph with optional resources."""
         return self.from_dict(subtree, resources=resources, resource_source=resource_source,
                               rules=rules, operation_id=operation_id)
 
     def from_dict(self, data, *, resources=None, resource_source=None, rules=None, operation_id=None):
-        """Analyze a public graph and its resources with an optional analysis ID."""
+        """Apply a public graph and its resources and return the commit summary."""
         if not isinstance(data, Mapping):
             raise TypeError("Import snapshot must be a manifest/graph mapping")
-        return self._analyze_package(
+        return self._apply_exchange(
             lambda endpoint: stage_snapshot(endpoint, data, resources=resources, resource_source=resource_source),
-            rules, operation_id=operation_id,
+            rules, operation_id,
         )
 
     def _export_arguments(self, roots, max_hops, root_class_boundary):
@@ -908,7 +908,8 @@ class Store:
                 with self._using_endpoint(endpoint), endpoint.execution() as execution:
                     endpoint.require_exchange()
                     reference = execution.run("deposit.exchange.export", selection, options, operation_id=operation_id)
-                bundle = ExchangeBundle(endpoint, reference, on_close=self._bundles.discard)
+                bundle = ExchangeBundle(endpoint, reference, namespace_id=self.namespace_id,
+                                        on_close=self._bundles.discard)
                 self._bundles.add(bundle)
                 return bundle
             except BaseException:
@@ -916,69 +917,39 @@ class Store:
                 raise
 
     def import_exchange(self, source, *, rules=None, operation_id=None):
-        """Analyze ZIP bytes or an authorized Exchange bundle with an optional analysis ID."""
+        """Apply an Exchange ZIP or authorized bundle and return its commit summary."""
         if isinstance(source, ExchangeBundle):
-            return self._analyze_package(lambda endpoint: package_for_target(source, endpoint),
-                                         rules, operation_id=operation_id, source=source)
-        return self._analyze_package(lambda endpoint: stage_zip(endpoint, source),
-                                     rules, operation_id=operation_id)
+            return self._apply_exchange(lambda endpoint: package_for_target(source, endpoint),
+                                        rules, operation_id, borrowed=source.source)
+        return self._apply_exchange(lambda endpoint: stage_zip(endpoint, source), rules, operation_id)
+
+    def _apply_exchange(self, stage, rules, operation_id, *, borrowed=None):
+        self._assert_not_collecting_batch()
+        rules = _import_rules(rules)
+        with self._serialized(), self._using_endpoint() as endpoint:
+            endpoint.require_exchange()
+            reference = stage(endpoint)
+            owned = reference != borrowed
+            try:
+                source = {name: reference[name] for name in ("packageId", "grant")}
+                with endpoint.execution() as execution:
+                    return execution.run("deposit.import.exchange", source, rules, operation_id=operation_id)
+            except OutcomeUnknown:
+                owned = False
+                raise
+            finally:
+                if owned:
+                    discard_package(endpoint, reference, control=True)
 
     def import_from(self, source_store, *, roots=None, max_hops=None,
                     root_class_boundary=True, rules=None, operation_id=None):
-        """Analyze an independently authenticated Store's export.
-
-        operation_id identifies analysis in the receiving Store."""
+        """Apply an independently authenticated Store's export."""
         if not isinstance(source_store, Store):
             raise TypeError("source_store must be an authenticated Store")
         _import_rules(rules)
         with source_store.export_exchange(roots=roots, max_hops=max_hops,
                                           root_class_boundary=root_class_boundary) as source:
-            return self._analyze_package(lambda endpoint: package_for_target(source, endpoint),
-                                         rules, operation_id=operation_id, source=source, own_source=True)
-
-    def _analyze_package(self, stage, rules, *, operation_id, source=None, own_source=False):
-        self._assert_not_collecting_batch()
-        rules = _import_rules(rules)
-        self._endpoint._require_capabilities("pagedImportResults")
-        with self._serialized(), self._using_endpoint() as endpoint:
-            endpoint.require_exchange()
-            reference = stage(endpoint)
-            direct = source is not None and reference == source.source
-            owned = not direct
-            retained = False
-            try:
-                with endpoint.execution() as execution:
-                    envelope = execution.run("deposit.import.analyze", {
-                        name: reference[name] for name in ("packageId", "grant")
-                    }, rules, operation_id=operation_id)
-                result = self._import_result(envelope)
-                if result.plan_id:
-                    with self._state_lock:
-                        self._ready_plans.add(result.plan_id)
-                        if owned or own_source:
-                            self._plan_packages[result.plan_id] = (reference, direct)
-                            retained = True
-                elif direct and own_source:
-                    # The conflict diagnostic itself still checks source authorization.
-                    self._result_packages.append(reference)
-                    retained = True
-                if direct and own_source and retained:
-                    source._detach()
-                if result.state == "IMPORT_CONFLICT":
-                    self._raise_import_diagnostic(result)
-                return result
-            except OperationCommittedAfterCancel as exc:
-                self._discard_cancelled_analysis(exc)
-                raise
-            except OutcomeUnknown:
-                # Admission may still be using the package. Expiry owns cleanup.
-                retained = True
-                if direct and own_source:
-                    source._detach()
-                raise
-            finally:
-                if owned and not retained:
-                    discard_package(endpoint, reference)
+            return self.import_exchange(source, rules=rules, operation_id=operation_id)
 
     def _analyze(self, procedure, arguments, *, operation_id=None):
         self._assert_not_collecting_batch()

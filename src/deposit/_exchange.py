@@ -1,17 +1,18 @@
 """Opaque Exchange intake, relay and leased reads."""
 
 from base64 import b64decode, b64encode
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from contextlib import contextmanager, suppress
-from hashlib import sha256
 from io import BytesIO, RawIOBase
 import json
 import os
 from pathlib import Path
 import re
+from shutil import copyfileobj
 import tempfile
 from threading import RLock
 from weakref import WeakSet
+from zipfile import ZipFile
 
 from .errors import DepositError, OperationCommittedAfterCancel, OutcomeUnknown, TransportError
 from .networkx import from_networkx
@@ -19,7 +20,6 @@ from .networkx import from_networkx
 
 CHUNK_BYTES = 1024 * 1024
 _RESOURCE = re.compile(r"resources/[a-f0-9]{64}")
-_DIGEST = re.compile(r"[a-f0-9]{64}")
 
 
 def _invalid(message):
@@ -27,18 +27,17 @@ def _invalid(message):
 
 
 class ExchangeBundle:
-    """An immutable package reference with one fixed Server reader lease."""
+    """An immutable package reference for leased ZIP and resource streams."""
 
-    def __init__(self, endpoint, reference, *, on_close=None):
+    def __init__(self, endpoint, reference, *, namespace_id=None, on_close=None):
         self._endpoint = endpoint
         self._reference = dict(reference)
         self._closed = False
-        self._inspection = None
+        self._namespace_id = namespace_id
         self._on_close = on_close
         self._lock = RLock()
         self._readers = WeakSet()
-        if (not all(isinstance(reference.get(key), str) for key in ("packageId", "grant", "sha256"))
-                or not _DIGEST.fullmatch(reference["sha256"])
+        if (not all(isinstance(reference.get(key), str) for key in ("packageId", "grant"))
                 or type(reference.get("bytes")) is not int or reference["bytes"] < 0):
             raise _invalid("Invalid Exchange package reference")
 
@@ -52,89 +51,35 @@ class ExchangeBundle:
                 raise ValueError("Exchange bundle is closed")
             return self._endpoint.call(f"deposit.exchange.{method}", *self.source.values(), *arguments)
 
-    def _inspect(self):
-        with self._lock:
-            if self._closed:
-                raise ValueError("Exchange bundle is closed")
-            if self._inspection is None:
-                envelope = self._request("inspect")
-                if (not isinstance(envelope.get("leaseId"), str) or not isinstance(envelope.get("manifest"), dict)
-                        or not isinstance(envelope.get("collections"), dict)):
-                    raise _invalid("Invalid Exchange inspection envelope")
-                self._inspection = envelope
-            return self._inspection
-
     def _live_identity(self):
         with self._lock:
             if self._closed:
                 raise ValueError("Exchange bundle is closed")
             return self._endpoint.live_identity()
 
-    @property
-    def manifest(self):
-        fields = self._inspect()["manifest"]
-        return {name: self._value({"type": value["kind"], **value}) if isinstance(value, dict) else value
-                for name, value in fields.items()}
-
-    @property
-    def graph(self):
-        envelope = self._inspect()
-        manifest = envelope["manifest"]
-        return {name: self._value({"type": descriptor["kind"], "collection": name, **descriptor})
-                for name, descriptor in envelope["collections"].items() if name not in manifest}
-
-    def _pages(self, collection):
-        lease = self._inspect()["leaseId"]
-        method = "memberPage" if collection == "files" else "graphPage"
-        arguments = (lease,) if collection == "files" else (lease, collection)
-        cursor = None
-        while True:
-            page = self._request(method, *arguments, cursor, 256)
-            entries = page.get("entries")
-            if (page.get("packageId") != self._reference["packageId"] or page.get("collection") != collection
-                    or not isinstance(entries, list) or len(entries) > 256):
-                raise _invalid("Invalid Exchange collection page")
-            yield from entries
-            following = page.get("nextCursor")
-            if following is None:
-                return
-            if not isinstance(following, dict) or not entries or following == cursor:
-                raise _invalid("Invalid Exchange collection cursor")
-            cursor = following
-
-    def _value(self, record):
-        kind = record.get("type")
-        if kind == "scalar":
-            return record["value"]
-        name = record.get("collection")
-        if not isinstance(name, str):
-            raise _invalid("Invalid Exchange collection descriptor")
-        if kind == "text":
-            return _Text(self, name)
-        count = record.get("count")
-        if type(count) is not int or count < 0:
-            raise _invalid("Invalid Exchange collection count")
-        if kind == "mapping":
-            return _Mapping(self, name, count)
-        if kind == "sequence":
-            return _Sequence(self, name, count)
-        raise _invalid("Unknown Exchange value type")
-
-    def open_resource(self, entry):
-        if not isinstance(entry, str) or not _RESOURCE.fullmatch(entry):
-            raise ValueError("Invalid Exchange resource member")
-        metadata = self.manifest["files"][entry]
-        return self._reader(entry, metadata["bytes"], metadata["sha256"])
-
-    def open_package_stream(self):
-        self._inspect()
-        return self._reader("package", self._reference["bytes"], self._reference["sha256"])
-
-    def _reader(self, member, size, checksum):
+    def _source_namespace(self):
         with self._lock:
             if self._closed:
                 raise ValueError("Exchange bundle is closed")
-            reader = _Reader(self, member, size, checksum)
+            if self._namespace_id is not None:
+                return self._namespace_id
+        with _archive(self) as archive, archive.open("manifest.json") as manifest:
+            return json.load(manifest).get("sourceNamespaceId")
+
+    def open_resource(self, entry):
+        """Read a known content-addressed resource member."""
+        if not isinstance(entry, str) or not _RESOURCE.fullmatch(entry):
+            raise ValueError("Invalid Exchange resource member")
+        return self._reader(entry, None)
+
+    def open_package_stream(self):
+        return self._reader("package", self._reference["bytes"])
+
+    def _reader(self, member, size):
+        with self._lock:
+            if self._closed:
+                raise ValueError("Exchange bundle is closed")
+            reader = _Reader(self, member, size)
             self._readers.add(reader)
             return reader
 
@@ -187,77 +132,11 @@ class ExchangeBundle:
                 self.close()
 
 
-class _Mapping(Mapping):
-    def __init__(self, bundle, collection, count):
-        self._bundle, self._collection, self._count = bundle, collection, count
-
-    def __len__(self):
-        return self._count
-
-    def items(self):
-        return self._items()
-
-    def _items(self):
-        for entry in self._bundle._pages(self._collection):
-            if self._collection == "files":
-                yield entry["member"], {"bytes": entry["bytes"], "sha256": entry["sha256"]}
-            else:
-                key = self._bundle._value(entry["key"])
-                yield str(key) if isinstance(key, _Text) else key, self._bundle._value(entry["value"])
-
-    def __iter__(self):
-        for key, _ in self._items():
-            yield key
-
-    def __getitem__(self, key):
-        for current, value in self._items():
-            if current == key:
-                return value
-        raise KeyError(key)
-
-
-class _Sequence(Sequence):
-    def __init__(self, bundle, collection, count):
-        self._bundle, self._collection, self._count = bundle, collection, count
-
-    def __len__(self):
-        return self._count
-
-    def __iter__(self):
-        for entry in self._bundle._pages(self._collection):
-            yield self._bundle._value(entry)
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return [self[position] for position in range(*index.indices(len(self)))]
-        wanted = index if index >= 0 else len(self) + index
-        if not 0 <= wanted < len(self):
-            raise IndexError(index)
-        for position, entry in enumerate(self):
-            if position == wanted:
-                return entry
-        raise _invalid("Exchange collection ended before its declared count")
-
-
-class _Text:
-    def __init__(self, bundle, collection):
-        self._bundle, self._collection = bundle, collection
-
-    def chunks(self):
-        for entry in self._bundle._pages(self._collection):
-            yield entry["value"]
-
-    def __str__(self):
-        return "".join(self.chunks())
-
-
 class _Reader(RawIOBase):
-    def __init__(self, bundle, member, size, checksum):
-        if type(size) is not int or size < 0 or not isinstance(checksum, str) or not _DIGEST.fullmatch(checksum):
-            raise _invalid("Invalid Exchange member metadata")
-        self._bundle, self._member, self._size, self._checksum = bundle, member, size, checksum
+    def __init__(self, bundle, member, size):
+        self._bundle, self._member, self._size = bundle, member, size
         self._offset = 0
-        self._digest = sha256()
+        self._lease = None
         self._verified = False
 
     def readable(self):
@@ -268,9 +147,14 @@ class _Reader(RawIOBase):
             raise ValueError("Exchange stream is closed")
         if self._verified or not target:
             return 0
-        lease = self._bundle._inspect()["leaseId"]
         limit = min(len(target), CHUNK_BYTES)
-        result = self._bundle._request("readChunk", lease, self._member, self._offset, limit)
+        result = self._bundle._request("readChunk", self._lease, self._member, self._offset, limit)
+        if self._lease is None:
+            lease, size = result.get("leaseId"), result.get("bytes")
+            if (not isinstance(lease, str) or not lease or type(size) is not int or size < 0
+                    or self._size is not None and size != self._size):
+                raise _invalid("Invalid Exchange read lease or member length")
+            self._lease, self._size = lease, size
         encoded = result.get("bytesBase64")
         if not isinstance(encoded, str) or len(encoded) > 4 * ((limit + 2) // 3):
             raise _invalid("Invalid Exchange chunk")
@@ -281,11 +165,8 @@ class _Reader(RawIOBase):
         if (result.get("offset") != self._offset or result.get("length") != len(block)
                 or len(block) != min(limit, self._size - self._offset)):
             raise _invalid("Invalid Exchange chunk position or length")
-        self._digest.update(block)
         self._offset += len(block)
         if self._offset == self._size:
-            if self._digest.hexdigest() != self._checksum:
-                raise DepositError("RESOURCE_CORRUPT", "Exchange stream checksum differs")
             self._verified = True
         target[:len(block)] = block
         return len(block)
@@ -343,7 +224,7 @@ def stage_zip(endpoint, source):
 
 
 def discard_package(endpoint, reference, *, control=False):
-    """Release any owned package that is no longer needed by a plan or reader."""
+    """Release an owned package when its caller finishes with it."""
     if not isinstance(reference, dict):
         return
     package_id, grant = reference.get("packageId"), reference.get("grant")
@@ -401,18 +282,13 @@ def _json_fragments(value):
             yield b":"
             yield from _json_fragments(child)
         yield b"}"
-    elif isinstance(value, (list, tuple, _Sequence)):
+    elif isinstance(value, (list, tuple)):
         yield b"["
         for index, child in enumerate(value):
             if index:
                 yield b","
             yield from _json_fragments(child)
         yield b"]"
-    elif isinstance(value, _Text):
-        yield b'"'
-        for chunk in value.chunks():
-            yield json.dumps(chunk, ensure_ascii=True)[1:-1].encode("ascii")
-        yield b'"'
     else:
         yield json.dumps(value, allow_nan=False).encode("ascii")
 
@@ -441,7 +317,7 @@ def stage_snapshot(endpoint, snapshot, *, resources=None, resource_source=None):
     explicit = resources if resources is not None else {}
     if resource_source is not None:
         if isinstance(resource_source, ExchangeBundle):
-            namespace = resource_source.manifest.get("sourceNamespaceId")
+            namespace = resource_source._source_namespace()
         else:
             from .store import Store
             if not isinstance(resource_source, Store):
@@ -491,9 +367,9 @@ def package_for_target(bundle, endpoint):
         same_actor_and_server = False
     if same_actor_and_server:
         try:
-            inspection = endpoint.call("deposit.exchange.inspect", *bundle.source.values())
-            if not isinstance(inspection, dict) or not isinstance(inspection.get("leaseId"), str):
-                raise _invalid("Invalid Exchange grant inspection response")
+            start = endpoint.call("deposit.exchange.readChunk", *bundle.source.values(), None, "package", 0, 1)
+            if not isinstance(start, dict) or not isinstance(start.get("leaseId"), str):
+                raise _invalid("Invalid Exchange grant response")
         except (DepositError, TransportError):
             # No destination action has been submitted. Relay still requires
             # every byte to be authorized by the independent source endpoint.
@@ -502,23 +378,26 @@ def package_for_target(bundle, endpoint):
             return bundle.source
     with bundle.open_package_stream() as reader:
         verified = stage_zip(endpoint, reader)
-    if (verified.get("bytes"), verified.get("sha256")) != (
-            bundle._reference["bytes"], bundle._reference["sha256"]):
+    if verified.get("bytes") != bundle._reference["bytes"]:
         with suppress(Exception):
             endpoint.call("deposit.exchange.discard", verified["packageId"], verified["grant"])
-        raise DepositError("RESOURCE_CORRUPT", "Receiving package digest differs from the source")
+        raise DepositError("RESOURCE_CORRUPT", "Receiving package length differs from the source")
     return {name: verified[name] for name in ("packageId", "grant")}
 
 
-def materialize_snapshot(bundle):
-    """Materialize the public current-graph dictionary from a leased export."""
-    def portable(value):
-        if isinstance(value, Mapping):
-            return {key: portable(child) for key, child in value.items()}
-        if isinstance(value, Sequence) and not isinstance(value, str):
-            return [portable(child) for child in value]
-        if isinstance(value, _Text):
-            return str(value)
-        return value
+@contextmanager
+def _archive(bundle):
+    with tempfile.TemporaryFile() as staging, bundle.open_package_stream() as source:
+        copyfileobj(source, staging, CHUNK_BYTES)
+        with ZipFile(staging) as archive:
+            yield archive
 
-    return {"manifest": portable(bundle.manifest), "graph": portable(bundle.graph)}
+
+def materialize_snapshot(bundle):
+    """Read a staged current-graph snapshot from its ZIP."""
+    with _archive(bundle) as archive:
+        with archive.open("manifest.json") as stream:
+            manifest = json.load(stream)
+        with archive.open("graph.json") as stream:
+            graph = json.load(stream)
+        return {"manifest": manifest, "graph": graph}

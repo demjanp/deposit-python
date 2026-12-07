@@ -419,7 +419,42 @@ def report_operation(operation_id, lookup):
     print(f"Operation {operation_id} server state: {state}", file=sys.stderr, flush=True)
 
 
-def migrate(client, args, password, source, snapshot, providers):
+def write_exchange_archive(path, snapshot, providers, server_version):
+    omitted = {"files", "name", "packageId", "historyMode", "includeHistory"}
+    manifest = {key: value for key, value in snapshot["manifest"].items() if key not in omitted}
+    manifest["depositVersion"] = server_version
+    with ZipFile(path, "w") as archive:
+        encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        with archive.open("graph.json", "w", force_zip64=True) as target:
+            buffer = bytearray()
+            for block in exchange_graph_blocks(snapshot["graph"], encoder):
+                buffer.extend(block)
+                if len(buffer) >= 1024 * 1024:
+                    target.write(buffer)
+                    buffer.clear()
+            if buffer:
+                target.write(buffer)
+        for entry, source_path in providers.items():
+            archive.write(source_path, entry)
+        archive.writestr("manifest.json", json.dumps(manifest, separators=(",", ":")).encode())
+
+
+def exchange_graph_blocks(graph, encoder):
+    yield b"{"
+    for i, (name, rows) in enumerate(graph.items()):
+        if i:
+            yield b","
+        yield encoder.encode(name).encode()
+        yield b":["
+        for j, row in enumerate(rows):
+            if j:
+                yield b","
+            yield encoder.encode(row).encode()
+        yield b"]"
+    yield b"}"
+
+
+def migrate(client, args, password, snapshot, providers):
     selector = {"id": str(args.namespace)}
     token = client.login(args.deposit_user, password)
     try:
@@ -430,63 +465,21 @@ def migrate(client, args, password, source, snapshot, providers):
         client.logout(token)
     with client.open_store(selector, username=args.deposit_user, password=password) as store:
         print(f"Selected Namespace {store.namespace_id}", flush=True)
-        analysis_id = client.new_operation_id()
+        operation_id = client.new_operation_id()
         started = perf_counter()
         try:
-            with store.from_dict(snapshot, resources=providers, operation_id=analysis_id) as analysis:
-                graph = snapshot["graph"]
-                if (analysis.state != "PLAN_READY" or not analysis.plan_id or analysis["conflicts"]
-                        or analysis["revision"] != 0):
-                    raise ValueError(f"Analysis did not produce a conflict-free plan for a fresh Namespace "
-                                     f"({analysis.state}, revision {analysis['revision']})")
-                summary = dict(analysis["summary"].items())
-                if summary["createObjects"] != len(graph["objects"]) or summary["reuseObjects"] != 0:
-                    raise ValueError("Analysis would reuse or omit source objects")
-                plan_id = analysis.plan_id
-        except (Exception, KeyboardInterrupt) as exc:
-            if isinstance(exc, DepositError) and hasattr(exc, "import_result"):
-                with exc.import_result:
-                    print(f"Analysis conflicts: {len(exc.import_result['conflicts'])}", file=sys.stderr)
-            report_operation(analysis_id, lambda: store.get_operation(analysis_id))
-            raise
-        print(f"Transfer and analysis: {perf_counter() - started:.3f} s, PLAN_READY "
-              f"(operation {analysis_id}, plan {plan_id})", flush=True)
-
-        apply_id = client.new_operation_id()
-        started = perf_counter()
-        try:
-            with store.import_apply(plan_id, operation_id=apply_id) as applied:
-                if applied.state != "APPLIED":
-                    raise ValueError(f"Unexpected apply state {applied.state}")
-                revision = applied["revision"]
-                print(f"Apply: {perf_counter() - started:.3f} s, APPLIED at revision {revision} "
-                      f"(operation {apply_id})", flush=True)
-                mappings = {kind: dict(rows.items()) for kind, rows in applied["identityMappings"].items()}
+            with TemporaryDirectory() as directory:
+                archive = Path(directory) / "snapshot.zip"
+                write_exchange_archive(archive, snapshot, providers, client.discover()["version"])
+                applied = store.import_exchange(archive, operation_id=operation_id)
+            if (applied["state"] != "APPLIED" or applied["revision"] != 1
+                    or applied["createdObjects"] != len(snapshot["graph"]["objects"])):
+                raise ValueError(f"Unexpected commit summary: {applied}")
         except (Exception, KeyboardInterrupt):
-            report_operation(apply_id, lambda: store.get_operation(apply_id))
+            report_operation(operation_id, lambda: store.get_operation(operation_id))
             raise
-
-        receipt = store.get_operation(apply_id)
-        if receipt["state"] != "COMMITTED":
-            raise ValueError(f"Apply operation {apply_id} server state: {receipt['state']}")
-        print(f"Operation {apply_id} COMMITTED", flush=True)
-        started = perf_counter()
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "readback.zip"
-            with store.export_exchange() as bundle:
-                bundle.save(path)
-            token = client.login(args.deposit_user, password)
-            try:
-                client.set_active_namespace(token, selector)
-
-                def coordinates(wkt, options):
-                    return client.wkt_to_coordinates(token, wkt, options)["coordinates"]
-
-                with ZipFile(path) as archive:
-                    verify(store.namespace_id, archive, revision, source, snapshot, mappings, coordinates)
-            finally:
-                client.logout(token)
-        print(f"Verification: {perf_counter() - started:.3f} s, graph and file bytes match", flush=True)
+        print(f"Apply committed at revision 1 in {perf_counter() - started:.3f} s "
+              f"(operation {operation_id})", flush=True)
 
 
 def main():
@@ -518,10 +511,10 @@ def main():
         password = os.environ.get("DEPOSIT_PASSWORD") or getpass("Deposit password: ")
         with GraphDatabase.driver(args.uri, auth=(args.bolt_user, bolt_password)) as driver:
             with Client(driver, database=args.database) as client:
-                migrate(client, args, password, source, snapshot, providers)
+                migrate(client, args, password, snapshot, providers)
     except (Exception, KeyboardInterrupt) as exc:
-        sys.exit(f"Migration did not complete verification: {exc}")
-    print(f"Import and verification complete: {perf_counter() - started:.3f} s")
+        sys.exit(f"Migration failed: {exc}")
+    print(f"Import complete: {perf_counter() - started:.3f} s")
 
 
 if __name__ == "__main__":

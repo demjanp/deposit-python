@@ -154,25 +154,14 @@ with store.export_exchange() as bundle:
     bundle.save("dataset.zip")
 ```
 
-Import an existing package into a receiving Store. Analysis creates a plan and applying it writes to the receiving Namespace. Review the analysis before choosing to apply it:
+Import a ZIP into the receiving Store in a single transaction.
 
 ```python
-with store.import_exchange("source.zip") as analysis:
-    plan_id = analysis.plan_id
-    print(analysis.state, plan_id)
+result = store.import_exchange("source.zip")
+print(result["state"], result["revision"])
 ```
 
-After reviewing the analysis and deciding to proceed, apply the plan:
-
-```python
-if plan_id:
-    with store.import_apply(plan_id) as result:
-        print(result.state)
-```
-
-An explicit import analysis ID identifies only analysis. Applying its plan is a separate tracked call with its own ID. Intermediate transfers also have separate IDs.
-
-The wrapper also supports imports from rows, graph snapshots, Pattern form data, and NetworkX graphs. Use `store.import_inspect(plan_id)` in a context manager to review an import plan or `store.discard_import_plan(plan_id)` to discard it. A whole-Namespace export includes retained history when history mode is persistent and requires Namespace owner access in that case. Use `client.clone_namespace(token, source)` to create a separate Namespace from a complete package. [Import plans](api.md#import-plans) · [Pattern matching and form import](api.md#patterns-and-user-tools) · [Namespace cloning](api.md#files-and-exchange)
+Tabular and Pattern-form imports use plans. Use `store.import_inspect(plan_id)` to review a plan, `store.import_apply(plan_id)` to apply it, or `store.discard_import_plan(plan_id)` to discard it. A whole-Namespace export includes retained history when history mode is persistent and requires Namespace owner access in that case. Use `client.clone_namespace(token, source)` to create a separate Namespace from a complete package. [Import plans](api.md#import-plans) · [Pattern matching and form import](api.md#patterns-and-user-tools) · [Namespace cloning](api.md#files-and-exchange)
 
 ## Use NetworkX
 
@@ -181,6 +170,6 @@ graph = store.to_networkx()  # directed multigraph
 print(graph.number_of_nodes())
 ```
 
-Start with a graph returned by `store.to_networkx()` and preserve its Deposit metadata and entity identities when editing. Use `store.from_networkx(graph)` in a context manager to analyze an import, then apply the plan if you want to write the changes. The server determines how imported records match existing records. [NetworkX graph format](api.md#networkx)
+Start with a graph returned by `store.to_networkx()` and preserve its Deposit metadata and entity identities when editing. Use `store.from_networkx(graph)` to import the edited graph in one transaction. The server determines how imported records match existing records. [NetworkX graph format](api.md#networkx)
 
 For additional Store procedures, including history and tabular exchange, see [calling server procedures](api.md#calling-server-procedures) and the [Deposit Server 2.0.1 procedure reference](https://github.com/demjanp/deposit-server/blob/2.0.1/doc/procedures.md).

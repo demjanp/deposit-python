@@ -163,21 +163,25 @@ Use `store.get_last_operation()` or `client.get_last_operation(token)` to read t
 - Upload a local file with `store.upload_resource(DResource(path=...))` or supply a readable binary stream with `DResource(stream=..., filename=...)`. The wrapper reads the borrowed stream from its current position and the caller closes it. Attach the returned resource to a resource Descriptor. A stored resource exposes `filename`, `resource_id`, and `is_image` when present. Use `resource.open(store)` in a context manager and consume the stream to EOF to verify the complete content. Closing before verification raises a `DepositError`.
 - The resource reader supports `read(size=-1)` and `readinto(buffer)` for byte-oriented reads. Use `readable()` or `closed` to check its state and `close()` for explicit cleanup.
 - `store.export_exchange(roots=None, max_hops=None, root_class_boundary=True, operation_id=None)` returns an `ExchangeBundle`. The default exports the whole Namespace and includes retained history when history mode is persistent, which requires owner access. For a subgraph, supply a nonempty list or tuple of Object handles, UUID strings, or `{"id": uuid}` selectors. The server accepts `max_hops` from 0 to 10 and defaults to 3. With `root_class_boundary=True`, traversal skips links between two non-root Objects when they share a Class with a root. Use the default traversal settings for whole-Namespace exports.
-- `ExchangeBundle` is available from `deposit.exchange`. Keep the bundle open while inspecting `bundle.manifest` or `bundle.graph`, or while reading streams from `bundle.open_package_stream()` or `bundle.open_resource(member_name)`. `bundle.save(path)` writes the verified ZIP. `bundle.source` exposes the authorized package reference. Close the bundle and its streams after use.
+- `ExchangeBundle` is available from `deposit.exchange`. Use `bundle.open_package_stream()` to stream the ZIP over Bolt, `bundle.save(path)` to save it to disk, or `bundle.open_resource(member_name)` to stream a known content-addressed resource member. `bundle.source` exposes the authorized package reference. Close the bundle and its streams after use.
 - `store.get_subtree(roots=None, max_hops=None, root_class_boundary=True)` returns a detached, revision-pinned snapshot with `manifest` and `graph` and omits history. Use this or `store.to_networkx()` when you need to inspect or manipulate graph data in Python.
-- `client.clone_namespace(token, source, operation_id=None)` creates a new Namespace atomically from a complete exchange package. Pass an authorized bundle, ZIP path, ZIP bytes, or binary stream. The authenticated actor owns the new Namespace. Use the returned `CloneResult` as a context manager to read `namespace_id`, `name`, `identity_mappings`, and `resource_mapping`. Track the clone under `scope="server"`.
+- `client.clone_namespace(token, source, name=None, operation_id=None)` creates a new Namespace atomically from a complete exchange package. Pass an authorized bundle, ZIP path, ZIP bytes, or binary stream. A ZIP path supplies the Namespace name by default. The authenticated actor owns the new Namespace. Use the returned `CloneResult` as a context manager to read `namespace_id`, `name`, `identity_mappings`, and `resource_mapping`. Track the clone under `scope="server"`.
 
-## Import plans
+## Exchange imports
 
-The following methods analyze input in the receiving Store. Each accepts `rules=` and an optional analysis `operation_id=`. The server determines matches, conflicts, and whether a plan is available.
+These methods apply the Exchange package in a single transaction. Pass `rules=` to control matching and `operation_id=` to track the import. The result contains the committed revision and creation counts.
 
 | Input | Python interface |
 | --- | --- |
 | Exchange package | `store.import_exchange(source)` accepts a ZIP path, ZIP bytes, a readable binary stream, a callable returning a binary stream context manager, or an authorized `ExchangeBundle`. |
-| Another Store | `store.import_from(source_store, roots=None, max_hops=None, root_class_boundary=True)` exports from an independently authenticated source Store before analysis in the receiving Store. |
-| Tabular rows | `store.import_rows(rows, relationships=None, targets=None)` accepts a list or tuple of row dictionaries. A row can contain `id` and a `values` map, for example `{"id": "row-1", "values": {"Code": "S-04"}}`. `targets` maps column names to roles, Classes, and Descriptors, and `relationships` can supply relationship records. |
+| Another Store | `store.import_from(source_store, roots=None, max_hops=None, root_class_boundary=True)` exports from an independently authenticated source Store and imports into the receiving Store. |
 | Graph snapshot | `store.from_dict(data, resources=None, resource_source=None)` and `store.import_subtree(subtree, resources=None, resource_source=None)` accept a portable `manifest` and `graph` mapping, such as the result of `get_subtree()`. |
-| Form data or NetworkX | See [Patterns](#patterns-and-user-tools) and [NetworkX](#networkx). |
+
+For snapshots that reference file content, supply `resources=` as a mapping from content-addressed member names to bytes, paths, binary streams, or callables returning binary stream context managers. You can also pass `resource_source=` as an authorized Store or Exchange bundle from the original Namespace. Borrowed binary streams are read from their current position and remain the caller's responsibility to close.
+
+## Import plans
+
+Tabular and Pattern-form imports analyze the input and return an import plan. `store.import_rows(rows, relationships=None, targets=None)` accepts a list or tuple of row dictionaries. `targets` maps column names to roles, Classes, and Descriptors. For form data, see [Patterns](#patterns-and-user-tools).
 
 To analyze a row against the sample Namespace, map its `Code` column to the `Code` Descriptor of a `Specimen`.
 
@@ -198,8 +202,6 @@ with store.import_rows(rows, targets=targets) as analysis:
 
 See the server procedure for the row matching rules and relationship schema. [Server row import](https://github.com/demjanp/deposit-server/blob/2.0.1/doc/procedures.md#depositimportrows)
 
-For snapshots that reference file content, supply `resources=` as a mapping from content-addressed member names to bytes, paths, binary streams, or callables returning binary stream context managers. You can also pass `resource_source=` as an authorized Store or exchange bundle from the original Namespace. Borrowed binary streams are read from their current position and remain the caller's responsibility to close.
-
 Use the analysis `ImportResult` in a context manager and retain its `plan_id` if one is available. Use `store.import_inspect(plan_id)` to read the analysis and the current plan observation, `store.import_apply(plan_id, operation_id=None)` to apply a ready plan, or `store.discard_import_plan(plan_id)` to discard an unused plan.
 
 `ImportResult` exposes `result_id`, `operation_id`, `state`, and `plan_id`. After inspection, `plan_observation` and `plan_state` describe the current plan lifecycle, while `state` belongs to the original analysis result. The result is also a mapping. Use its `collections` entry to discover available collections, then access them by name. Paged collections use `LazyResultMapping` or `LazyResultSequence`. Large text uses `LazyText.iter_chunks()` or `LazyText.read(size)`, where `size` counts characters and `len(text)` gives the UTF-8 byte count.
@@ -214,6 +216,6 @@ Read lazy values while their result and its owning Store or Client are open and 
 - Keep Class and Object node keys in the form `(namespace_id, kind, id)`, with matching `kind` and `id` attributes. Object Descriptors are stored on their owning Object nodes.
 - Keep edge keys equal to the edge IDs. A Membership runs from Object to Class, a Relationship from Object to Object, and a ClassRelationship from Class to Class. Preserve consistent endpoints and finite JSON-portable attributes.
 
-Analyze the edited graph with `store.from_networkx(graph)` in the receiving Store and review the result before applying its plan. For referenced resources, pass content providers keyed by package member name as `resources=`, or pass a Store or exchange bundle from the original Namespace as `resource_source=`. [Quickstart exchange workflow](quickstart.md#import-and-export)
+Import the edited graph with `store.from_networkx(graph)` in the receiving Store. For referenced resources, pass content providers keyed by package member name as `resources=`, or pass a Store or exchange bundle from the original Namespace as `resource_source=`. [Quickstart exchange workflow](quickstart.md#import-and-export)
 
-Use `deposit.networkx.to_networkx(snapshot)` and `deposit.networkx.from_networkx(graph)` for local conversion between a portable snapshot and a graph. The module functions perform no server calls. The Store's `from_networkx()` analyzes the converted snapshot on the server.
+Use `deposit.networkx.to_networkx(snapshot)` and `deposit.networkx.from_networkx(graph)` for local conversion between a portable snapshot and a graph. The module functions perform no server calls. The Store's `from_networkx()` applies the converted snapshot on the server.
