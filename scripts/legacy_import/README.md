@@ -22,8 +22,9 @@ alongside the intermediate JSON available through verification. The JSON
 references local files by absolute path. Linked remote content is copied to
 that working directory when a descriptor references it.
 
-Use a source-matched Deposit Server 2.0.1 installation and an enabled Deposit
-account. Create a fresh disposable Namespace for each import with the
+Use a Deposit Server 2.0.1 source build with the exchange index write
+reservation fix (server commit `13b8150`) and an enabled Deposit account.
+Create a fresh disposable Namespace for each import with the
 documented `deposit.create.namespace` procedure using your Deposit session token.
 
 ```cypher
@@ -42,9 +43,10 @@ runs, set `DEPOSIT_BOLT_PASSWORD` and `DEPOSIT_PASSWORD` in the process environm
 
 Use `--database` when the selected Neo4j database differs from `neo4j`.
 Success means the import was committed and its exported graph and file bytes
-matched the converted source. The scripts report timings, counts, omitted
-resources, and the Namespace and import operation IDs. If verification fails
-after a committed apply, the Namespace remains available for inspection.
+matched the source after the conversions below. The scripts report timings,
+counts, omitted resources, and the Namespace and import operation IDs. If
+verification fails after a committed apply, the Namespace remains available
+for inspection.
 
 The extractor reports ignored subclass links, extra class memberships,
 descriptor locations, saved queries, and user tools. For multiple memberships,
