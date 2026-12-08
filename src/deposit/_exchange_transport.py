@@ -190,7 +190,6 @@ class OperationEndpoint:
             self._verified_connection = None
             raise DepositError("SCOPE_MISMATCH", "The authenticated operation Namespace changed")
         self._actor = actor
-        self._settlement_timeout = client._settlement_timeout
 
     def control(self, procedure, *arguments):
         with self._control_lock:
