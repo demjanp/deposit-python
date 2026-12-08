@@ -255,6 +255,8 @@ class _LifetimeNative:
 
 
 def _wrap(owner: "StoreResult", value: Any) -> Any:
+    if value is None or type(value) in (str, bool, int, float):
+        return value
     if isinstance(value, (Node, Relationship, Path)):
         return _LifetimeNative(owner, value)
     if isinstance(value, list):
