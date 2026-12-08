@@ -43,7 +43,7 @@ class Client:
     """
 
     def __init__(self, driver: Driver, *, owns_driver: bool = False, database: str | None = None,
-                 settlement_timeout: float | None = 1.0):
+                 settlement_timeout: float | None = None):
         if settlement_timeout is not None and (type(settlement_timeout) not in (int, float)
                 or not math.isfinite(settlement_timeout) or settlement_timeout < 0):
             raise ValueError("settlement_timeout must be nonnegative and finite, or None")
