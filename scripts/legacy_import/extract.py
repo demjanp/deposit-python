@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import shutil
 import sys
 from collections import Counter
@@ -98,7 +99,7 @@ def local_resource(url, stored, folder):
     return None
 
 
-def extract(store, pickle_path, output):
+def extract(store, pickle_path, output, *, download_timeout=None):
     class_edges = [
         (source, target, label) for source, target, label in store.G.iter_class_relations()
         if not label.startswith("~")
@@ -154,7 +155,7 @@ def extract(store, pickle_path, output):
                             if staging is None:
                                 staging = Path(mkdtemp(prefix="legacy-resources-", dir=output.parent))
                             path = staging / str(len(resources))
-                            with urlopen(url, timeout=10) as stream, path.open("xb") as target:
+                            with urlopen(url, timeout=download_timeout) as stream, path.open("xb") as target:
                                 shutil.copyfileobj(stream, target)
                             resources[key] = path
                     path = resources[key]
@@ -209,7 +210,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pickle", type=Path)
     parser.add_argument("output", type=Path, help="New intermediate JSON file")
+    parser.add_argument("--download-timeout", type=float, help="Remote resource socket timeout in seconds")
     args = parser.parse_args()
+    if args.download_timeout is not None and (not math.isfinite(args.download_timeout) or args.download_timeout <= 0):
+        parser.error("--download-timeout must be a positive finite number")
     started = perf_counter()
     try:
         path = args.pickle.resolve(strict=True)
@@ -219,7 +223,7 @@ def main():
         if not reader.data_to_store(reader.load_data(str(path)), store, str(path)):
             raise ValueError("The native legacy reader did not restore the graph")
         store.set_datasource(reader)
-        extract(store, path, args.output.resolve())
+        extract(store, path, args.output.resolve(), download_timeout=args.download_timeout)
     except Exception as exc:
         sys.exit(f"Extraction failed: {exc}")
     print(f"Extraction: {perf_counter() - started:.3f} s")

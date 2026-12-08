@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from contextlib import contextmanager, suppress
 from functools import cache
@@ -41,7 +42,12 @@ class Client:
     authentication is intentionally separate from Store construction.
     """
 
-    def __init__(self, driver: Driver, *, owns_driver: bool = False, database: str | None = None):
+    def __init__(self, driver: Driver, *, owns_driver: bool = False, database: str | None = None,
+                 settlement_timeout: float | None = 1.0):
+        if settlement_timeout is not None and (type(settlement_timeout) not in (int, float)
+                or not math.isfinite(settlement_timeout) or settlement_timeout < 0):
+            raise ValueError("settlement_timeout must be nonnegative and finite, or None")
+        self._settlement_timeout = settlement_timeout
         self._driver = driver
         self._owns_driver = owns_driver
         self._database = database

@@ -3,7 +3,7 @@
 from contextlib import contextmanager, suppress
 from itertools import chain, islice
 from threading import Lock
-from time import sleep
+from time import monotonic, sleep
 from uuid import uuid7
 
 from neo4j import GraphDatabase
@@ -80,6 +80,7 @@ class OperationEndpoint:
         self.token = token
         self.scope = scope
         self._actor = actor
+        self._settlement_timeout = client._settlement_timeout
         self._lock = Lock()
         self._control_lock = Lock()
         self._active_id = None
@@ -189,6 +190,7 @@ class OperationEndpoint:
             self._verified_connection = None
             raise DepositError("SCOPE_MISMATCH", "The authenticated operation Namespace changed")
         self._actor = actor
+        self._settlement_timeout = client._settlement_timeout
 
     def control(self, procedure, *arguments):
         with self._control_lock:
@@ -422,10 +424,13 @@ class OperationExecution:
             if self._matches(status, operation_id) and status.get("state") in {"RUNNING", "REGISTERED"} and not cancel:
                 cancel = True
                 status = endpoint._operation_status(operation_id, True)
-            for _ in range(3):
-                if not self._matches(status, operation_id) or status.get("state") != "CANCEL_REQUESTED":
+            timeout = endpoint._settlement_timeout
+            deadline = None if timeout is None else monotonic() + timeout
+            while self._matches(status, operation_id) and status.get("state") == "CANCEL_REQUESTED":
+                remaining = 0.025 if deadline is None else deadline - monotonic()
+                if remaining <= 0:
                     break
-                sleep(0.025)
+                sleep(min(0.025, remaining))
                 status = endpoint._operation_status(operation_id, False)
         except Exception:
             raise OutcomeUnknown(operation_id, endpoint.scope) from failure

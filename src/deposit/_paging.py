@@ -18,9 +18,10 @@ class QueryPage(dict):
 class QueryIterator:
     """Fetch pages only when needed; closing never replays or restarts a cursor."""
 
-    def __init__(self, store, querystr: str, parameters: dict[str, Any], page_size: int):
+    def __init__(self, store, querystr: str, parameters: dict[str, Any], page_size: int, timeout_ms: int | None = None):
         self._store = store
         self._querystr = querystr
+        self._query_options = {} if timeout_ms is None else {"timeout_ms": timeout_ms}
         self._parameters = parameters
         self._page_size = page_size
         self._cursor: str | None = None
@@ -50,7 +51,7 @@ class QueryIterator:
             cursor = None if self._first else self._cursor
             try:
                 page = self._store.get_query_page(
-                    self._querystr, parameters=self._parameters, page_size=self._page_size, cursor=cursor
+                    self._querystr, parameters=self._parameters, page_size=self._page_size, cursor=cursor, **self._query_options
                 )
                 self._validate_page(page)
             except BaseException:
@@ -82,13 +83,13 @@ class QueryIterator:
         elif self._columns != columns:
             raise DepositError("REVISION_CONFLICT", "Query page schema changed during iteration")
 
-    def materialize(self, *, max_items: int = 10_000) -> list[dict[str, Any]]:
-        if type(max_items) is not int or max_items < 0:
+    def materialize(self, *, max_items: int | None = None) -> list[dict[str, Any]]:
+        if max_items is not None and (type(max_items) is not int or max_items < 0):
             raise ValueError("max_items must be a nonnegative integer")
         output = []
         try:
             for item in self:
-                if len(output) >= max_items:
+                if max_items is not None and len(output) >= max_items:
                     raise ValueError(f"Query materialization exceeds max_items={max_items}")
                 output.append(item)
         except BaseException:
@@ -195,13 +196,13 @@ class EntityPageIterator:
         if any(not isinstance(item, dict) for item in page["items"]):
             raise DepositError("INVALID_RESPONSE", "Entity page contains an invalid item")
 
-    def materialize(self, *, max_items: int = 10_000):
-        if type(max_items) is not int or max_items < 0:
+    def materialize(self, *, max_items: int | None = None):
+        if max_items is not None and (type(max_items) is not int or max_items < 0):
             raise ValueError("max_items must be a nonnegative integer")
         result = []
         try:
             for item in self:
-                if len(result) >= max_items:
+                if max_items is not None and len(result) >= max_items:
                     raise ValueError(f"Page materialization exceeds max_items={max_items}")
                 result.append(item)
         except BaseException:

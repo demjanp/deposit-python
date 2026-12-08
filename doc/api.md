@@ -58,7 +58,9 @@ Relationship dictionaries contain the relationship ID, label, and directed endpo
 
 Each query page contains `columns`, `rows`, and `nextCursor`. Each row contains `values` and `presence` dictionaries keyed by output column. Read `presence` to tell whether a value was present, including an explicit null. Query page sizes run from 1 to 1,000. For manual paging, pass the returned `nextCursor` with the same query and parameters until it is `None`. If the Namespace changes and invalidates a cursor, start a new query to read the new revision. [Deposit Query Language](https://github.com/demjanp/deposit-server/blob/2.0.1/doc/query-language.md)
 
-Use paged iterators as context managers or call `close()` when finished. Query and entity page iterators also support `materialize(max_items=10_000)` to collect the remaining items with a limit. Entity page iterators expose the revision after reading a page. Neighbor traversal returns a generator. Call its `close()` if you stop early.
+Use paged iterators as context managers or call `close()` when finished. Query and entity page iterators support `materialize()` to collect the remaining items, or `materialize(max_items=10_000)` to set a ceiling. Pass `timeout_ms` to `get_query_page()` or `iter_query()` to set a server deadline per page. Entity page iterators expose the revision after reading a page. Neighbor traversal returns a generator. Call its `close()` if you stop early.
+
+Set `Client(..., settlement_timeout=seconds)` to control how long operation recovery polls for cancellation to settle. The default is one second. Pass `None` to keep polling until the operation changes state.
 
 ### Create and edit records
 

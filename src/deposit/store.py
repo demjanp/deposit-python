@@ -879,8 +879,6 @@ class Store:
         if roots is not None:
             if not isinstance(roots, (list, tuple)):
                 raise TypeError("roots must be a list or tuple of Object UUIDs")
-            if len(roots) > (1_048_576 - 1024) // 39:
-                raise DepositError("LIMIT_EXCEEDED", "Explicit export selector exceeds request budget")
             selection = []
             for root in roots:
                 if isinstance(root, DObject):
@@ -1226,7 +1224,8 @@ class Store:
         return Batch(self)
 
     def get_query_page(self, querystr: str, *, parameters: dict[str, Any] | None = None,
-                       page_size: int | None = None, cursor: str | None = None) -> dict[str, Any]:
+                       page_size: int | None = None, cursor: str | None = None,
+                       timeout_ms: int | None = None) -> dict[str, Any]:
         """Return one typed, revision-bound page from the server query engine."""
         from .values import decode_value
         if not isinstance(querystr, str) or not querystr:
@@ -1244,6 +1243,10 @@ class Store:
             options["pageSize"] = page_size
         if cursor is not None:
             options["cursor"] = cursor
+        if timeout_ms is not None:
+            if type(timeout_ms) is not int or not 0 <= timeout_ms <= 2**63 - 1:
+                raise ValueError("timeout_ms must be a nonnegative signed 64-bit integer")
+            options["timeoutMs"] = timeout_ms
         bound_parameters = _query_parameters(parameters)
         with self.call("deposit.get.queryPage", querystr, bound_parameters, options) as result:
             first = next(result, None)
@@ -1289,7 +1292,7 @@ class Store:
                           "nextCursor": next_cursor})
 
     def iter_query(self, querystr: str, *, parameters: dict[str, Any] | None = None,
-                   page_size: int = 200):
+                   page_size: int = 200, timeout_ms: int | None = None):
         """Create a lazy row iterator over cursor-bound query pages."""
         from ._paging import QueryIterator
         if not isinstance(querystr, str) or not querystr:
@@ -1302,7 +1305,7 @@ class Store:
             raise ValueError("page_size must be an integer from 1 through 1000")
         if self._batch_collection is not None:
             raise RuntimeError("Store operations are unavailable while collecting a batch")
-        return QueryIterator(self, querystr, _query_parameters(parameters), page_size)
+        return QueryIterator(self, querystr, _query_parameters(parameters), page_size, timeout_ms)
 
     def query_from(self, queries):
         """Yield one first page for each independent ``(query, parameters)`` pair."""
