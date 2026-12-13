@@ -12,7 +12,7 @@ from .errors import DepositError
 
 
 class QueryPage(dict):
-    """Portable page payload; revision and scope remain opaque server cursor state."""
+    """Portable query page with its checked Namespace revision."""
 
 
 class QueryIterator:
@@ -29,6 +29,7 @@ class QueryIterator:
         self._rows: list[dict[str, Any]] = []
         self._row_index = 0
         self._columns = None
+        self._revision = None
         self._first = True
         self._closed = False
         self._finished = False
@@ -75,13 +76,14 @@ class QueryIterator:
         return row
 
     def _validate_page(self, page):
-        if not isinstance(page, dict) or set(page) != {"columns", "rows", "nextCursor"}:
+        if not isinstance(page, dict) or set(page) != {"columns", "rows", "nextCursor", "revision"}:
             raise DepositError("INVALID_RESPONSE", "Query iterator received an invalid page")
         columns = tuple((column["name"], column["type"]) for column in page["columns"])
         if self._columns is None:
             self._columns = columns
-        elif self._columns != columns:
-            raise DepositError("REVISION_CONFLICT", "Query page schema changed during iteration")
+            self._revision = page["revision"]
+        elif self._columns != columns or self._revision != page["revision"]:
+            raise DepositError("REVISION_CONFLICT", "Query page schema or revision changed during iteration")
 
     def materialize(self, *, max_items: int | None = None) -> list[dict[str, Any]]:
         if max_items is not None and (type(max_items) is not int or max_items < 0):

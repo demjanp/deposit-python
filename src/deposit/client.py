@@ -355,6 +355,18 @@ class Client:
             "deposit.get.namespacePage", token, selection, {} if page is None else page
         )
 
+    def create_namespace(self, token: str, name: str, properties: dict[str, Any] | None = None,
+                         *, operation_id: str | None = None) -> dict[str, Any]:
+        """Create a Namespace in server scope without selecting it."""
+        route = "deposit.create.namespace"
+        arguments = bind_client_arguments(domain_arguments(tracked_procedure(route)),
+                                          (name, {} if properties is None else properties))
+        with self._operation_endpoint(token, "server") as endpoint, endpoint.execution() as execution:
+            data = execution.run(route, *arguments, operation_id=operation_id)
+        if not isinstance(data, dict) or not isinstance(data.get("id"), str) or not data["id"]:
+            raise DepositError("INVALID_RESPONSE", "Namespace creation returned no Namespace identity")
+        return data
+
     def prune_resources_status(self, token: str, prune_id: str) -> Any:
         """Read status for an existing resource-pruning operation."""
         return self._invoke_client_procedure("deposit.admin.pruneResourcesStatus", token, prune_id)

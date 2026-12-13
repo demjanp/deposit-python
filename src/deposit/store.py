@@ -1255,14 +1255,16 @@ class Store:
             if next(result, None) is not None:
                 raise DepositError("INVALID_RESPONSE", "Query page returned multiple page records")
             data = first.get("data")
-        if not isinstance(data, dict) or set(data) != {"columns", "rows", "nextCursor"}:
-            raise DepositError("INVALID_RESPONSE", "Query page returned an invalid page")
+        if not isinstance(data, dict) or set(data) != {"columns", "rows", "nextCursor", "revision"}:
+            raise DepositError("INVALID_RESPONSE", "Query page requires revision and editable targets from a matching Server")
         columns = data["columns"]
         rows = data["rows"]
         next_cursor = data["nextCursor"]
+        revision = data["revision"]
         if (not isinstance(columns, list) or not isinstance(rows, list)
-                or (next_cursor is not None and not isinstance(next_cursor, str))):
-            raise DepositError("INVALID_RESPONSE", "Query page returned invalid columns, rows, or cursor")
+                or (next_cursor is not None and not isinstance(next_cursor, str))
+                or type(revision) is not int or revision < 0):
+            raise DepositError("INVALID_RESPONSE", "Query page returned invalid columns, rows, cursor, or revision")
         names = []
         for column in columns:
             if not isinstance(column, dict) or set(column) != {"name", "type"}:
@@ -1270,26 +1272,40 @@ class Store:
             if not isinstance(column["name"], str) or not isinstance(column["type"], str) or column["name"] in names:
                 raise DepositError("INVALID_RESPONSE", "Query page returned duplicate or invalid columns")
             names.append(column["name"])
+        keys = set(names)
         detached_rows = []
         for row in rows:
-            if not isinstance(row, dict) or set(row) != {"values", "presence"}:
+            if not isinstance(row, dict) or set(row) != {"values", "presence", "targets"}:
                 raise DepositError("INVALID_RESPONSE", "Query page returned an invalid row")
-            values, presence = row["values"], row["presence"]
-            if not isinstance(values, dict) or not isinstance(presence, dict) or set(values) != set(names) or set(presence) != set(names):
+            values, presence, targets = row["values"], row["presence"], row["targets"]
+            if any(not isinstance(item, dict) or set(item) != keys for item in (values, presence, targets)):
                 raise DepositError("INVALID_RESPONSE", "Query page row does not match its columns")
             if any(type(flag) is not bool for flag in presence.values()):
                 raise DepositError("INVALID_RESPONSE", "Query page presence flags must be booleans")
             decoded = {}
+            detached_targets = {}
             for column in columns:
                 name, kind = column["name"], column["type"]
+                target = targets[name]
+                if target is not None:
+                    if (not isinstance(target, dict) or set(target) != {"objectId", "descriptor"}
+                            or not isinstance(target["objectId"], str)
+                            or not (target["descriptor"] is None or isinstance(target["descriptor"], str))):
+                        raise DepositError("INVALID_RESPONSE", "Query page returned an invalid edit target")
+                    try:
+                        uuid.UUID(target["objectId"])
+                    except ValueError as exc:
+                        raise DepositError("INVALID_RESPONSE", "Query page edit target has an invalid Object UUID") from exc
+                    target = dict(target)
+                detached_targets[name] = target
                 try:
                     decoded[name] = decode_value(kind, values[name]) if kind in _DOMAIN_VALUE_TYPES else values[name]
                 except (TypeError, ValueError, OverflowError) as exc:
                     raise DepositError("INVALID_RESPONSE", "Query page contains an invalid typed value") from exc
-            detached_rows.append({"values": decoded, "presence": dict(presence)})
+            detached_rows.append({"values": decoded, "presence": dict(presence), "targets": detached_targets})
         from ._paging import QueryPage
         return QueryPage({"columns": [dict(column) for column in columns], "rows": detached_rows,
-                          "nextCursor": next_cursor})
+                          "nextCursor": next_cursor, "revision": revision})
 
     def iter_query(self, querystr: str, *, parameters: dict[str, Any] | None = None,
                    page_size: int = 200, timeout_ms: int | None = None):

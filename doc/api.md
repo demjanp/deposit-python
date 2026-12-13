@@ -28,6 +28,7 @@ Use the [quickstart](quickstart.md) to install the wrapper and open a Store. Thi
 | Read or select the active Namespace | `client.get_active_namespace(token)` returns a dictionary or `None` if no Namespace is selected. Use `client.set_active_namespace(token, namespace)` with a name or `{"id": uuid}` to select one. |
 | Read one visible user or Namespace | `client.get_user(token, selection)`, `client.get_namespace(token, selection)`. Pass an explicit selector such as a username, Namespace name, or `{"id": uuid}`. |
 | List visible users or Namespaces | `client.get_users(token, selection=None)`, `client.get_namespaces(token, selection=None)` return tuples of portable dictionaries. |
+| Create a Namespace | `client.create_namespace(token, name, properties=None, operation_id=None)` returns a portable Namespace with its ID after commit. The server grants the creator ownership. Creation leaves Namespace selection unchanged. |
 | Read a page of users or Namespaces | `client.get_user_page(token, selection=None, page=None)`, `client.get_namespace_page(token, selection=None, page=None)`. Pass a map with `pageSize` and optionally `cursor`, using the returned `nextCursor` to continue. |
 | Read or set administrative mode for a session | `client.get_administrative_mode(token)`, `client.set_administrative_mode(token, enabled)`. Use the Store methods of the same names for its own session, omitting the token. |
 | Preview or run resource pruning | `client.prune_resources(token, options, operation_id=None)`. The default is a dry run. Use `{"dryRun": False}` to run a tracked prune in the active Namespace or add `"scope": "all"` for a server-wide prune. Use `client.prune_resources_status(token, prune_id)` for a prune status lookup. |
@@ -56,7 +57,9 @@ Use a Class name or an explicit ID selector for Classes and an Object ID for Obj
 
 Relationship dictionaries contain the relationship ID, label, and directed endpoint IDs in `id`, `label`, `sourceId`, and `targetId`. Pass source and target handles or a label to the paged methods to filter the results.
 
-Each query page contains `columns`, `rows`, and `nextCursor`. Each row contains `values` and `presence` dictionaries keyed by output column. Read `presence` to tell whether a value was present, including an explicit null. Query page sizes run from 1 to 1,000. For manual paging, pass the returned `nextCursor` with the same query and parameters until it is `None`. If the Namespace changes and invalidates a cursor, start a new query to read the new revision. [Deposit Query Language](https://github.com/demjanp/deposit-server/blob/2.0.1/doc/query-language.md)
+Each query page contains `columns`, `rows`, `nextCursor`, and the checked Namespace `revision`. Each row contains `values`, `presence`, and `targets` keyed by output column. Read `presence` to distinguish a missing value from an explicit null. An unambiguous target contains `objectId` and `descriptor` (the original name, or `None` for an Object projection). A missing or null Descriptor can still have a target. Ambiguous results and absent joined Objects have `None` targets. The iterator yields the same row shape.
+
+Query page sizes run from 1 to 1,000. Pass `nextCursor` with the same query and parameters until it is `None`. Restart the query if the Namespace changes and invalidates the cursor. Use matching Server and Python builds. The strict page decoder requires the new fields, including on empty pages, and older strict readers reject them.
 
 Use paged iterators as context managers or call `close()` when finished. Query and entity page iterators support `materialize()` to collect the remaining items, or `materialize(max_items=10_000)` to set a ceiling. Pass `timeout_ms` to `get_query_page()` or `iter_query()` to set a server deadline per page. Entity page iterators expose the revision after reading a page. Neighbor traversal returns a generator. Call its `close()` if you stop early.
 
@@ -146,7 +149,7 @@ By default, the wrapper generates and registers an ID for every tracked operatio
 
 - `Store.call()` for procedures marked as always tracked. Convenience setters such as `store.create_class_descriptor()` generate their own IDs. Use the corresponding tracked `Store.call()` route to pass an explicit ID.
 - Store exchange and import methods `export_exchange()`, `import_exchange()`, `import_from()`, `import_rows()`, `import_subtree()`, `from_dict()`, `from_networkx()`, `import_data_by_pattern()`, and `import_apply()`.
-- Client methods `clone_namespace()` and `prune_resources()`. Pruning accepts an explicit ID when the options set `dryRun` to `False`.
+- Client methods `create_namespace()`, `clone_namespace()`, and `prune_resources()`. Pruning accepts an explicit ID when the options set `dryRun` to `False`. Inspect an uncertain Namespace creation by its operation ID in server scope before attempting another creation.
 
 An explicit import analysis ID identifies the analysis. Intermediate transfers and plan application are distinct operations with their own IDs.
 
